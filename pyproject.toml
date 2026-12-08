@@ -1,0 +1,8 @@
+[project]
+name = "sec19-beam-quality-compute"
+version = "0.1.0"
+description = "Beam candidate scorer trading ranking accuracy against serialized model bytes"
+requires-python = ">=3.9"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
