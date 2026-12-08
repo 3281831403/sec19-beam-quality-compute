@@ -1,18 +1,45 @@
-"""Beam candidate scorer (initial implementation).
+"""Beam candidate scorer.
 
-The scorer keeps a fixed number of feature weights, which bounds the artifact for
-any candidate stream, and reuses them for every query.
+A linear scorer over the candidate features.  The serialized artifact stores
+per-dimension int8 weight codes plus a single int8 bias code, so its size is
+linear in the feature count and stays within the 20-byte budget for up to ten
+features::
+
+    magic(3) | dim(1) | scale_code(1) | bias_code(1) | weight_codes(dim)
+
+The weight quantization scale is chosen per fitted model from the largest
+fitted weight so the int8 range is fully exercised.  This keeps the effective
+step small for both flat weight profiles (tiny weights) and peaked ones (a few
+large weights).  The scale is stored as one byte; any reconstruction error in
+the scale multiplies every score by the same constant and therefore cannot
+change any pairwise ordering.  The bias shifts every score by the same amount,
+so its coarse one-byte quantization is ranking-neutral as well.
 """
 
-import struct
-
 _MAGIC = b"BR0"
-_MAX_DIM = 4
-_WEIGHT_SCALE = 96.0
-_BIAS_SCALE = 2000.0
+_MAX_DIM = 10
+_WEIGHT_CODE_MAX = 127
+# The per-model scale is stored as a uint8 code: reconstructed scale = code * 4.
+_SCALE_UNIT = 4.0
+_SCALE_CODE_MAX = 255
+# Workload biases live in [-0.3, 0.3]; this scale keeps them inside int8.
+_BIAS_SCALE = 200.0
+
+
+def _decode_signed(code):
+    return (code + 128) % 256 - 128
+
+
+def _encode_signed(value):
+    if value > 127:
+        value = 127
+    elif value < -127:
+        value = -127
+    return int(round(value)) & 0xFF
 
 
 def _solve(rows, dim):
+    """Least-squares fit of bias + dim weights via Gaussian elimination."""
     size = dim + 1
     matrix = [[0.0] * size for _ in range(size)]
     rhs = [0.0] * size
@@ -47,44 +74,70 @@ def _solve(rows, dim):
 
 
 def fit(samples):
-    rows = [([float(value) for value in features], float(score)) for features, score in samples]
-    weights = _solve(rows, _MAX_DIM) if rows else [0.0] * (_MAX_DIM + 1)
+    rows = [([float(value) for value in features], float(score))
+            for features, score in samples]
+    dim = min(_MAX_DIM, len(rows[0][0])) if rows else _MAX_DIM
+    solution = _solve(rows, dim) if rows else [0.0] * (dim + 1)
+
+    bias = solution[0]
+    weights = solution[1:]
+
+    # Adaptive scale: stretch the largest fitted weight to (near) code 127 so
+    # flat profiles get a fine step instead of wasting the int8 range.
+    peak = max((abs(weight) for weight in weights), default=0.0)
+    target_scale = _WEIGHT_CODE_MAX / peak if peak > 0.0 else 1.0
+    scale_code = int(round(target_scale / _SCALE_UNIT))
+    if scale_code < 1:
+        scale_code = 1
+    elif scale_code > _SCALE_CODE_MAX:
+        scale_code = _SCALE_CODE_MAX
+    stored_scale = scale_code * _SCALE_UNIT
+
     codes = bytearray()
-    for index in range(_MAX_DIM):
-        quantized = int(round(weights[index + 1] * _WEIGHT_SCALE))
-        if quantized > 127:
-            quantized = 127
-        elif quantized < -127:
-            quantized = -127
-        codes.append(quantized & 0xFF)
-    bias = int(round(weights[0] * _BIAS_SCALE))
-    if bias > 32767:
-        bias = 32767
-    elif bias < -32768:
-        bias = -32768
-    return {"codes": bytes(codes), "bias": bias}
+    for weight in weights:
+        codes.append(_encode_signed(weight * stored_scale))
+
+    return {
+        "dim": dim,
+        "scale_code": scale_code,
+        "bias_code": _decode_signed(_encode_signed(bias * _BIAS_SCALE)),
+        "codes": bytes(codes),
+    }
 
 
 def score(model, queries):
-    weights = [((code + 128) % 256 - 128) / _WEIGHT_SCALE for code in model["codes"]]
-    bias = model["bias"] / _BIAS_SCALE
+    scale = model["scale_code"] * _SCALE_UNIT
+    weights = [_decode_signed(code) / scale for code in model["codes"]]
+    bias = model["bias_code"] / _BIAS_SCALE
     out = []
     for query in queries:
         features = [float(value) for value in query]
         total = bias
-        for index in range(min(_MAX_DIM, len(features))):
-            total += weights[index] * features[index]
+        for index, weight in enumerate(weights):
+            if index < len(features):
+                total += weight * features[index]
         out.append(total)
     return out
 
 
 def serialize(model):
-    return _MAGIC + model["codes"] + struct.pack(">h", model["bias"])
+    header = bytes((model["dim"], model["scale_code"],
+                    model["bias_code"] & 0xFF))
+    return _MAGIC + header + model["codes"]
 
 
 def deserialize(data):
     if data[:3] != _MAGIC:
         raise ValueError("unsupported scorer format")
-    codes = data[3:3 + _MAX_DIM]
-    bias = struct.unpack(">h", data[3 + _MAX_DIM:5 + _MAX_DIM])[0]
-    return {"codes": codes, "bias": bias}
+    dim = data[3]
+    scale_code = data[4]
+    bias_code = _decode_signed(data[5])
+    codes = data[6:6 + dim]
+    if len(codes) != dim:
+        raise ValueError("truncated scorer payload")
+    return {
+        "dim": dim,
+        "scale_code": scale_code,
+        "bias_code": bias_code,
+        "codes": codes,
+    }
